@@ -4,6 +4,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.lang.management.ManagementFactory;
+import java.lang.management.MemoryUsage;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
@@ -17,6 +18,14 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
+import javax.management.ListenerNotFoundException;
+import javax.management.Notification;
+import javax.management.NotificationEmitter;
+import javax.management.NotificationListener;
+
+import com.sun.management.GarbageCollectionNotificationInfo;
+import com.sun.management.GarbageCollectorMXBean;
+import com.sun.management.GcInfo;
 import com.sun.management.OperatingSystemMXBean;
 import com.sun.management.ThreadMXBean;
 
@@ -43,6 +52,8 @@ public class HostMemoryManagemant {
 	private static final Object memoryCheckLock = new Object();
 	private final static AtomicBoolean resourceHalvinglock = new AtomicBoolean(
 			false);
+// Application slowdown signal
+	private static volatile boolean slowdownRequired = false;
 
 	/**
 	 * Sets the maximum amount of memory for application to use.
@@ -455,13 +466,20 @@ public class HostMemoryManagemant {
 		} catch (ArithmeticException _) {
 			requiredBytes = Long.MAX_VALUE;
 		}
-		/*
-		 * if (requiredBytes < 0 || requiredBytes > memoryLimitBytes) { return null; }
-		 * while (true) { long current = reservedMemoryBytes.get(); if (requiredBytes >
-		 * memoryLimitBytes - current) { return null; } if
-		 * (reservedMemoryBytes.compareAndSet(current, current + requiredBytes)) {
-		 * break; } }
-		 */
+		if (slowdownRequired) {
+			if ((requiredBytes < 0 || requiredBytes > memoryLimitBytes)) {
+				return null;
+			}
+			while (true) {
+				long current = reservedMemoryBytes.get();
+				if (requiredBytes > memoryLimitBytes - current) {
+					return null;
+				}
+				if (reservedMemoryBytes.compareAndSet(current, current + requiredBytes)) {
+					break;
+				}
+			}
+		}
 		TaskReservation reservation = new TaskReservation(
 				id,
 				taskName,
@@ -649,6 +667,7 @@ public class HostMemoryManagemant {
 	 * @param <T>
 	 */
 	public static <T> TaskResult<T> executeAndReturnResult(String taskName, long memoryAllocationOverride, final TaskAction<T> action) throws Exception {
+		GCMonitor.start();
 		if (autoRefreshMemoryLimits.get()) {
 			refreshMemoryBudgetIfRequired();
 		}
@@ -747,5 +766,237 @@ public class HostMemoryManagemant {
 		sb.append("================================="); //$NON-NLS-1$
 		T_Log.log(sb.toString());
 		return sb.toString();
+	}
+
+	public final class GCMonitor {
+		// Configurable thresholds
+		private static final double HIGH_HEAP_USAGE = 0.85;
+		private static final double CRITICAL_HEAP_USAGE = 0.90;
+		private static final long HIGH_GC_TIME_MS = 500;
+		private static final int HIGH_GC_COUNT = 5;
+		private static final AtomicBoolean STARTED = new AtomicBoolean(
+				false);
+		private static final Object LOCK = new Object();
+		private static final ScheduledExecutorService SCHEDULER = Executors.newSingleThreadScheduledExecutor(r -> {
+			Thread t = new Thread(
+					r,
+					"GC-Statistics"); //$NON-NLS-1$
+			t.setDaemon(true);
+			return t;
+		});
+		private static final Map<NotificationEmitter, NotificationListener> REGISTERED_LISTENERS = new ConcurrentHashMap<>();
+		// Current window counters
+		private static long currentCount;
+		private static long currentTotalTime;
+		private static long currentMaxTime;
+		private static String lastGcName = "None"; //$NON-NLS-1$
+		private static String lastGcCause = "None"; //$NON-NLS-1$
+		// Last two completed windows
+		private static volatile WindowStats latestWindow = WindowStats.empty();
+		private static volatile WindowStats previousWindow = WindowStats.empty();
+
+		public static final class WindowStats {
+			public final long count;
+			public final long totalGcTimeMs;
+			public final long maxGcTimeMs;
+			@SuppressWarnings("hiding")
+			public final String lastGcName;
+			@SuppressWarnings("hiding")
+			public final String lastGcCause;
+
+			private WindowStats(long count, long totalGcTimeMs, long maxGcTimeMs, String lastGcName, String lastGcCause) {
+				this.count = count;
+				this.totalGcTimeMs = totalGcTimeMs;
+				this.maxGcTimeMs = maxGcTimeMs;
+				this.lastGcName = lastGcName;
+				this.lastGcCause = lastGcCause;
+			}
+
+			private static WindowStats empty() {
+				return new WindowStats(
+						0,
+						0,
+						0,
+						"None", //$NON-NLS-1$
+						"None" //$NON-NLS-1$
+				);
+			}
+
+			public double averageGcTimeMs() {
+				return this.count == 0 ? 0 : (double) this.totalGcTimeMs / this.count;
+			}
+
+			@Override
+			public String toString() {
+				return "WindowStats{" + //$NON-NLS-1$
+						"count=" + this.count + //$NON-NLS-1$
+						", totalGcTimeMs=" + this.totalGcTimeMs + //$NON-NLS-1$
+						", maxGcTimeMs=" + this.maxGcTimeMs + //$NON-NLS-1$
+						", averageGcTimeMs=" + averageGcTimeMs() + //$NON-NLS-1$
+						", lastGcName='" + this.lastGcName + '\'' + //$NON-NLS-1$
+						", lastGcCause='" + this.lastGcCause + '\'' + //$NON-NLS-1$
+						'}';
+			}
+		}
+
+		public static void start() {
+			if (!STARTED.compareAndSet(false, true)) {
+				return;
+			}
+			int registered = 0;
+			for (GarbageCollectorMXBean gc : ManagementFactory.getPlatformMXBeans(GarbageCollectorMXBean.class)) {
+				if (!(gc instanceof NotificationEmitter)) {
+					continue;
+				}
+				NotificationEmitter emitter = (NotificationEmitter) gc;
+				NotificationListener listener = (notification, _) -> {
+					if (!GarbageCollectionNotificationInfo.GARBAGE_COLLECTION_NOTIFICATION.equals(notification.getType())) {
+						return;
+					}
+					try {
+						processGCEvent(notification);
+					} catch (Exception e) {
+						T_Log.log("GC event processing error: ", e //$NON-NLS-1$
+						);
+					}
+				};
+				try {
+					emitter.addNotificationListener(listener, null, null);
+					REGISTERED_LISTENERS.put(emitter, listener);
+					registered++;
+					T_Log.log("GC listener registered: " + gc.getName() //$NON-NLS-1$
+					);
+				} catch (Exception e) {
+					T_Log.log("Unable to register GC listener: " //$NON-NLS-1$
+							+ gc.getName(), e);
+				}
+			}
+			if (registered == 0) {
+				T_Log.log("WARNING: No GC notification listeners registered." //$NON-NLS-1$
+				);
+			}
+			// Rotate statistics every 3 seconds
+			SCHEDULER.scheduleAtFixedRate(GCMonitor::rotateWindow, refreshRate, refreshRate, TimeUnit.MILLISECONDS);
+			T_Log.log("GC monitoring started."); //$NON-NLS-1$
+		}
+
+		private static void processGCEvent(Notification notification) {
+			GarbageCollectionNotificationInfo info = GarbageCollectionNotificationInfo.from((javax.management.openmbean.CompositeData) notification.getUserData());
+			GcInfo gcInfo = info.getGcInfo();
+			synchronized (LOCK) {
+				currentCount++;
+				currentTotalTime += gcInfo.getDuration();
+				currentMaxTime = Math.max(currentMaxTime, gcInfo.getDuration());
+				lastGcName = info.getGcName();
+				lastGcCause = info.getGcCause();
+			}
+		}
+
+		private static void rotateWindow() {
+			synchronized (LOCK) {
+				WindowStats completed = new WindowStats(
+						currentCount,
+						currentTotalTime,
+						currentMaxTime,
+						lastGcName,
+						lastGcCause);
+				previousWindow = latestWindow;
+				latestWindow = completed;
+				// Reset counters for next window
+				currentCount = 0;
+				currentTotalTime = 0;
+				currentMaxTime = 0;
+				lastGcName = "None"; //$NON-NLS-1$
+				lastGcCause = "None"; //$NON-NLS-1$
+				// rotate then auto update usage report
+				MemoryUsage usage = ManagementFactory.getMemoryMXBean().getHeapMemoryUsage();
+				reportUsage(usage);
+			}
+		}
+
+		public static void reportUsage(MemoryUsage usage) {
+			if (usage == null) {
+				return;
+			}
+			long used = usage.getUsed();
+			long committed = usage.getCommitted();
+			long max = usage.getMax();
+			double heapUsage = max > 0 ? (double) used / max : -1;
+			WindowStats current = latestWindow;
+			WindowStats previous = previousWindow;
+			boolean highMemory = heapUsage >= HIGH_HEAP_USAGE;
+			boolean criticalMemory = heapUsage >= CRITICAL_HEAP_USAGE;
+			boolean highGCActivity = current.totalGcTimeMs >= HIGH_GC_TIME_MS || current.count >= HIGH_GC_COUNT;
+			boolean gcGettingWorse = current.totalGcTimeMs > previous.totalGcTimeMs * 1.5 && current.totalGcTimeMs > 100;
+			boolean slowdown = criticalMemory || (highMemory && highGCActivity) || (heapUsage >= 0.75 && gcGettingWorse);
+			slowdownRequired = slowdown;
+			T_Log.log("========== JVM USAGE =========="); //$NON-NLS-1$
+			T_Log.log("Heap used: " + used / (1024 * 1024) + " MB" //$NON-NLS-1$ //$NON-NLS-2$
+			);
+			T_Log.log("Heap committed: " + committed / (1024 * 1024) + " MB" //$NON-NLS-1$ //$NON-NLS-2$
+			);
+			T_Log.log("Heap max: " + max / (1024 * 1024) + " MB" //$NON-NLS-1$ //$NON-NLS-2$
+			);
+			T_Log.log("Heap usage: " //$NON-NLS-1$
+					+ (heapUsage >= 0 ? String.format("%.2f%%", Double.valueOf(heapUsage * 100)) //$NON-NLS-1$
+							: "Unknown") //$NON-NLS-1$
+			);
+			T_Log.log("GC events (last 3s): " + current.count //$NON-NLS-1$
+			);
+			T_Log.log("GC total time (last 3s): " //$NON-NLS-1$
+					+ current.totalGcTimeMs + " ms" //$NON-NLS-1$
+			);
+			T_Log.log("GC average duration: " //$NON-NLS-1$
+					+ current.averageGcTimeMs() + " ms" //$NON-NLS-1$
+			);
+			T_Log.log("Previous GC time: " //$NON-NLS-1$
+					+ previous.totalGcTimeMs + " ms" //$NON-NLS-1$
+			);
+			T_Log.log("Slowdown required: " + slowdownRequired //$NON-NLS-1$
+			);
+			T_Log.log("==============================="); //$NON-NLS-1$
+		}
+
+		public static synchronized void shutdown() {
+			if (!STARTED.get()) {
+				return;
+			}
+			T_Log.log("Shutting down GC monitoring..."); //$NON-NLS-1$
+			// 1. Stop accepting new scheduled executions
+			SCHEDULER.shutdownNow();
+			// 2. Unregister every GC notification listener
+			for (Map.Entry<NotificationEmitter, NotificationListener> entry : REGISTERED_LISTENERS.entrySet()) {
+				try {
+					entry.getKey().removeNotificationListener(entry.getValue());
+				} catch (ListenerNotFoundException ignored) {
+					T_Log.log("Already removed GC listener: ", ignored, true); //$NON-NLS-1$
+				} catch (Exception e) {
+					T_Log.log("Failed to remove GC listener: ", e //$NON-NLS-1$
+					);
+				}
+			}
+			// 3. Clear listener references
+			REGISTERED_LISTENERS.clear();
+			// 4. Wait for scheduler termination
+			try {
+				if (!SCHEDULER.awaitTermination(5, TimeUnit.SECONDS)) {
+					T_Log.log("GC scheduler did not terminate in time." //$NON-NLS-1$
+					);
+				}
+			} catch (InterruptedException _) {
+				Thread.currentThread().interrupt();
+			}
+			// 5. Reset monitoring state
+			slowdownRequired = false;
+			synchronized (LOCK) {
+				currentCount = 0;
+				currentTotalTime = 0;
+				currentMaxTime = 0;
+				latestWindow = WindowStats.empty();
+				previousWindow = WindowStats.empty();
+			}
+			STARTED.set(false);
+			T_Log.log("GC monitoring completely stopped."); //$NON-NLS-1$
+		}
 	}
 }
