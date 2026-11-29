@@ -14,6 +14,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import com.sun.management.OperatingSystemMXBean;
@@ -303,6 +304,47 @@ public class HostMemoryManagemant {
 			return getMinimumTaskUsageMB(getTaskName());
 		}
 
+		/**
+		 * Execute a task and track its memory usage statistics.
+		 * 
+		 * @return
+		 */
+		public <T> T trackTask(String taskName, final TaskAction<T> action) throws Exception {
+			return trackTask(taskName, -1, action);
+		}
+
+		/**
+		 * Execute a task and track its memory usage statistics.
+		 * 
+		 * @param <T>
+		 */
+		@SuppressWarnings("resource")
+		public <T> T trackTask(String taskName, long memoryAllocationOverride, final TaskAction<T> action) throws Exception {
+			AtomicReference<TaskResult<T>> taskResult = new AtomicReference<>();
+			AtomicReference<Exception> taskException = new AtomicReference<>();
+			Thread thread = new Thread(
+					() -> {
+						try {
+							TaskResult<T> result = executeAndReturnResult(taskName, memoryAllocationOverride, action);
+							this.totalAllocatedBytes.addAndGet(result.getTaskHandle().getTotalAllocatedBytes());
+							taskResult.set(result);
+						} catch (Exception e) {
+							taskException.set(e);
+						}
+					});
+			registerThread(thread);
+			try {
+				thread.start();
+				thread.join();
+				if (taskException.get() != null) {
+					throw taskException.get();
+				}
+				return taskResult.get().getResult();
+			} finally {
+				unregisterThread(thread);
+			}
+		}
+
 		@Override
 		public void close() {
 			if (this.closed.compareAndSet(false, true)) {
@@ -311,6 +353,24 @@ public class HostMemoryManagemant {
 				this.trackedThreads.clear();
 				release(this.reservation);
 			}
+		}
+	}
+
+	public static class TaskResult<T> {
+		private T result;
+		private TaskHandle taskHandle;
+
+		public TaskResult(T result, TaskHandle taskHandle) {
+			this.result = result;
+			this.taskHandle = taskHandle;
+		}
+
+		public T getResult() {
+			return this.result;
+		}
+
+		public TaskHandle getTaskHandle() {
+			return this.taskHandle;
 		}
 	}
 
@@ -557,24 +617,38 @@ public class HostMemoryManagemant {
 
 	@FunctionalInterface
 	public interface TaskAction<T> {
-		void execute(T taskHandle) throws Exception;
+		T executeAndReturn(TaskHandle handle) throws Exception;
+
+		default void execute(TaskHandle taskHandle) throws Exception {
+			executeAndReturn(taskHandle);
+		}
 	}
 
 	/**
-	 * Execute a task if the needed memory is available and track its memory usage
-	 * statistics.
-	 */
-	public static void execute(String taskName, final TaskAction<TaskHandle> action) throws Exception {
-		execute(taskName, -1, action);
-	}
-
-	/**
-	 * Execute a task if the needed memory is available and track its memory usage
-	 * statistics.
+	 * Execute a task and track its memory usage statistics.
 	 * 
 	 * @param <T>
 	 */
-	public static void execute(String taskName, long memoryAllocationOverride, final TaskAction<TaskHandle> action) throws Exception {
+	public static <T> void execute(String taskName, final TaskAction<T> action) throws Exception {
+		executeAndReturnResult(taskName, -1, action);
+	}
+
+	/**
+	 * Execute a task and track its memory usage statistics.
+	 * 
+	 * @param <T>
+	 * 
+	 */
+	public static <T> void execute(String taskName, long memoryAllocationOverride, final TaskAction<T> action) throws Exception {
+		executeAndReturnResult(taskName, memoryAllocationOverride, action);
+	}
+
+	/**
+	 * Execute a task and track its memory usage statistics.
+	 * 
+	 * @param <T>
+	 */
+	public static <T> TaskResult<T> executeAndReturnResult(String taskName, long memoryAllocationOverride, final TaskAction<T> action) throws Exception {
 		if (autoRefreshMemoryLimits.get()) {
 			refreshMemoryBudgetIfRequired();
 		}
@@ -593,7 +667,9 @@ public class HostMemoryManagemant {
 			}
 			handle.registerThread(Thread.currentThread());
 			try {
-				action.execute(handle);
+				return new TaskResult<>(
+						action.executeAndReturn(handle),
+						handle);
 			} finally {
 				handle.unregisterThread(Thread.currentThread());
 				long allocatedBytes = handle.getTotalAllocatedBytes();
