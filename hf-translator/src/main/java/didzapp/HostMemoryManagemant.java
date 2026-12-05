@@ -53,7 +53,7 @@ public class HostMemoryManagemant {
 	private final static AtomicBoolean resourceHalvinglock = new AtomicBoolean(
 			false);
 // Application slowdown signal
-	private static volatile boolean slowdownRequired = false;
+	public static volatile boolean slowdownRequired = false;
 
 	/**
 	 * Sets the maximum amount of memory for application to use.
@@ -410,22 +410,31 @@ public class HostMemoryManagemant {
 						if (this.totalAllocatedBytes.get() > 0.75 * Long.MAX_VALUE) {
 							this.executionCount.set(this.executionCount.get() / 2);
 							this.totalAllocatedBytes.set(this.totalAllocatedBytes.get() / 2);
-							T_Log.log(taskName + ": Memory Usage Variables Halved: Total Executions: " + this.executionCount.get()); //$NON-NLS-1$
-							T_Log.log(taskName + ": Memory Usage Variables Halved: Total Memory Usage MB: " + this.totalAllocatedBytes.get() / (1024L * 1024L)); //$NON-NLS-1$
-							T_Log.log(taskName + ": Memory Usage Minimum MB: " + this.minimumAllocatedBytes.get() / (1024L * 1024L)); //$NON-NLS-1$
-							T_Log.log(taskName + ": Memory Usage Maximum MB: " + this.maximumAllocatedBytes.get() / (1024L * 1024L)); //$NON-NLS-1$
-							T_Log.log(taskName + ": Memory Usage Average MB: " + this.averageAllocatedBytes.get() / (1024L * 1024L)); //$NON-NLS-1$
+							if (T_Log.debug) {
+								StringBuilder sb = new StringBuilder();
+								sb.append("===== Task Memory Statistics =====\n"); //$NON-NLS-1$
+								sb.append(taskName + ": Memory Usage Variables Halved: Total Executions: " + this.executionCount.get()); //$NON-NLS-1$
+								sb.append(taskName + ": Memory Usage Variables Halved: Total Memory Usage MB: " + this.totalAllocatedBytes.get() / (1024L * 1024L)); //$NON-NLS-1$
+								sb.append(taskName + ": Memory Usage Minimum MB: " + this.minimumAllocatedBytes.get() / (1024L * 1024L)); //$NON-NLS-1$
+								sb.append(taskName + ": Memory Usage Maximum MB: " + this.maximumAllocatedBytes.get() / (1024L * 1024L)); //$NON-NLS-1$
+								sb.append(taskName + ": Memory Usage Average MB: " + this.averageAllocatedBytes.get() / (1024L * 1024L)); //$NON-NLS-1$
+								T_Log.log(sb.toString());
+							}
 						}
 					} finally {
 						resourceHalvinglock.set(false);
 					}
 				}
 			} else {
-				T_Log.log(taskName + ": Total Executions: " + this.executionCount.get()); //$NON-NLS-1$
-				T_Log.log(taskName + ": Total Memory Usage MB: " + this.totalAllocatedBytes.get() / (1024L * 1024L)); //$NON-NLS-1$
-				T_Log.log(taskName + ": Memory Usage Minimum MB: " + this.minimumAllocatedBytes.get() / (1024L * 1024L)); //$NON-NLS-1$
-				T_Log.log(taskName + ": Memory Usage Maximum MB: " + this.maximumAllocatedBytes.get() / (1024L * 1024L)); //$NON-NLS-1$
-				T_Log.log(taskName + ": Memory Usage Average MB: " + this.averageAllocatedBytes.get() / (1024L * 1024L)); //$NON-NLS-1$
+				if (T_Log.debug) {
+					StringBuilder sb = new StringBuilder();
+					sb.append(taskName + ": Total Executions: " + this.executionCount.get()); //$NON-NLS-1$
+					sb.append(taskName + ": Total Memory Usage MB: " + this.totalAllocatedBytes.get() / (1024L * 1024L)); //$NON-NLS-1$
+					sb.append(taskName + ": Memory Usage Minimum MB: " + this.minimumAllocatedBytes.get() / (1024L * 1024L)); //$NON-NLS-1$
+					sb.append(taskName + ": Memory Usage Maximum MB: " + this.maximumAllocatedBytes.get() / (1024L * 1024L)); //$NON-NLS-1$
+					sb.append(taskName + ": Memory Usage Average MB: " + this.averageAllocatedBytes.get() / (1024L * 1024L)); //$NON-NLS-1$
+					T_Log.log(sb.toString());
+				}
 			}
 		}
 
@@ -681,8 +690,8 @@ public class HostMemoryManagemant {
 		T_Log.log("Reserved Memory MB: " + reservedMemoryBytes.get() / (1024L * 1024L)); //$NON-NLS-1$
 		try (TaskHandle handle = tryAcquire(taskName, reserve)) {
 			if (handle == null) {
-				throw new IllegalStateException(
-						"Insufficient Resources For Task: " + taskName); //$NON-NLS-1$
+				throw new SlowdownNeededException(
+						taskName); // $NON-NLS-1$
 			}
 			handle.registerThread(Thread.currentThread());
 			try {
@@ -715,6 +724,15 @@ public class HostMemoryManagemant {
 		}
 	}
 
+	public static class SlowdownNeededException extends IllegalStateException {
+		private static final long serialVersionUID = 1L;
+
+		public SlowdownNeededException(String taskName) {
+			super(
+					"Insufficient Resources For Task: " + taskName); //$NON-NLS-1$
+		}
+	}
+
 	/**
 	 * Refresh memory limits if after refresh time.
 	 */
@@ -725,17 +743,7 @@ public class HostMemoryManagemant {
 				return;
 			}
 			synchronized (memoryCheckLock) {
-				if (T_Log.debug) {
-					T_Log.log("========== MEMORY DIAGNOSTICS =========="); //$NON-NLS-1$
-					T_Log.log("Host Total MB: " + getHostTotalMemoryMB()); //$NON-NLS-1$
-					T_Log.log("Host Free MB: " + getHostAvailableMemoryMB()); //$NON-NLS-1$
-					T_Log.log("JVM Maximum MB: " + getJvmMaximumMemoryMB()); //$NON-NLS-1$
-					T_Log.log("JVM Committed MB: " + getJvmComittedMemoryMB()); //$NON-NLS-1$
-					T_Log.log("JVM Used MB: " + getJvmUsedMemoryMB()); //$NON-NLS-1$
-					T_Log.log("JVM Available MB: " + getJvmAvailableMemoryMB()); //$NON-NLS-1$
-					T_Log.log("Total Executed Tasks: " + totalCompletedTasks.get()); //$NON-NLS-1$
-					T_Log.log("Total Memory Used MB: " + totalMemoryUsage.get() / (1024L * 1024L)); //$NON-NLS-1$
-				}
+				printStatus();
 				now = System.currentTimeMillis();
 				if (now - lastMemoryCheckTimestamp >= refreshRate) {
 					long recommendedMB = getRecommendedMemoryBudgetMB();
@@ -749,23 +757,25 @@ public class HostMemoryManagemant {
 	/**
 	 * Returns a string representing the current memory statistics.
 	 */
-	public static String printStatus() {
+	public static void printStatus() {
 		StringBuilder sb = new StringBuilder();
-		sb.append("===== Host Memory Statistics =====\n"); //$NON-NLS-1$
+		sb.append("===== Host Memory And JVM Statistics =====\n"); //$NON-NLS-1$
 		sb.append("Host Total Memory: ").append(getHostTotalMemoryMB()).append(" MB\n"); //$NON-NLS-1$ //$NON-NLS-2$
 		sb.append("Host Available Memory: ").append(getHostAvailableMemoryMB()).append(" MB\n"); //$NON-NLS-1$ //$NON-NLS-2$
 		sb.append("Host Used Memory: ").append(getHostUsedMemoryMB()).append(" MB\n"); //$NON-NLS-1$ //$NON-NLS-2$
-		sb.append("---------------------------------\n"); //$NON-NLS-1$
+		sb.append("=================================\n"); //$NON-NLS-1$
 		sb.append("JVM Maximum Memory: ").append(getJvmMaximumMemoryMB()).append(" MB\n"); //$NON-NLS-1$ //$NON-NLS-2$
 		sb.append("JVM Used Memory: ").append(getJvmUsedMemoryMB()).append(" MB\n"); //$NON-NLS-1$ //$NON-NLS-2$
 		sb.append("JVM Available Memory: ").append(getJvmAvailableMemoryMB()).append(" MB\n"); //$NON-NLS-1$ //$NON-NLS-2$
-		sb.append("---------------------------------\n"); //$NON-NLS-1$
+		sb.append("=================================\n"); //$NON-NLS-1$
 		sb.append("Task Memory Budget: ").append(getRecommendedMemoryBudgetMB()).append(" MB\n"); //$NON-NLS-1$ //$NON-NLS-2$
 		sb.append("Reserved Memory: ").append(getReservedMemoryMB()).append(" MB\n"); //$NON-NLS-1$ //$NON-NLS-2$
 		sb.append("Active Tasks: ").append(getActiveTaskCount()).append("\n"); //$NON-NLS-1$ //$NON-NLS-2$
+		sb.append("=================================\n"); //$NON-NLS-1$
+		sb.append("Total Executed Tasks: " + totalCompletedTasks.get()); //$NON-NLS-1$
+		sb.append("Total Memory Used MB: " + totalMemoryUsage.get() / (1024L * 1024L)); //$NON-NLS-1$
 		sb.append("================================="); //$NON-NLS-1$
 		T_Log.log(sb.toString());
-		return sb.toString();
 	}
 
 	public final class GCMonitor {
@@ -856,7 +866,7 @@ public class HostMemoryManagemant {
 					try {
 						processGCEvent(notification);
 					} catch (Exception e) {
-						T_Log.log("GC event processing error: ", e //$NON-NLS-1$
+						T_Log.log("GC Event Processing Error: ", e //$NON-NLS-1$
 						);
 					}
 				};
@@ -864,20 +874,20 @@ public class HostMemoryManagemant {
 					emitter.addNotificationListener(listener, null, null);
 					REGISTERED_LISTENERS.put(emitter, listener);
 					registered++;
-					T_Log.log("GC listener registered: " + gc.getName() //$NON-NLS-1$
+					T_Log.log("GC Listener Registered: " + gc.getName() //$NON-NLS-1$
 					);
 				} catch (Exception e) {
-					T_Log.log("Unable to register GC listener: " //$NON-NLS-1$
+					T_Log.log("Unable To Register GC Listener: " //$NON-NLS-1$
 							+ gc.getName(), e);
 				}
 			}
 			if (registered == 0) {
-				T_Log.log("WARNING: No GC notification listeners registered." //$NON-NLS-1$
+				T_Log.log("No GC Notification Listeners Registered." //$NON-NLS-1$
 				);
 			}
-			// Rotate statistics every 3 seconds
+			// Rotate statistics at refresh rate
 			SCHEDULER.scheduleAtFixedRate(GCMonitor::rotateWindow, refreshRate, refreshRate, TimeUnit.MILLISECONDS);
-			T_Log.log("GC monitoring started."); //$NON-NLS-1$
+			T_Log.log("GC Monitoring Started."); //$NON-NLS-1$
 		}
 
 		private static void processGCEvent(Notification notification) {
@@ -914,6 +924,13 @@ public class HostMemoryManagemant {
 			}
 		}
 
+		/**
+		 * Report current heap memory and garbage colleaction statistics.
+		 * 
+		 * @param usage
+		 * 
+		 * 
+		 */
 		public static void reportUsage(MemoryUsage usage) {
 			if (usage == null) {
 				return;
@@ -927,41 +944,55 @@ public class HostMemoryManagemant {
 			boolean highMemory = heapUsage >= HIGH_HEAP_USAGE;
 			boolean criticalMemory = heapUsage >= CRITICAL_HEAP_USAGE;
 			boolean highGCActivity = current.totalGcTimeMs >= HIGH_GC_TIME_MS || current.count >= HIGH_GC_COUNT;
-			boolean gcGettingWorse = current.totalGcTimeMs > previous.totalGcTimeMs * 1.5 && current.totalGcTimeMs > 100;
-			boolean slowdown = criticalMemory || (highMemory && highGCActivity) || (heapUsage >= 0.75 && gcGettingWorse);
+			boolean gcGettingWorse = current.totalGcTimeMs > (previous.totalGcTimeMs * 1.5) && current.totalGcTimeMs > (HIGH_GC_TIME_MS / 5);
+			boolean slowdown = criticalMemory || (highMemory && highGCActivity) || (heapUsage >= HIGH_HEAP_USAGE && gcGettingWorse);
 			slowdownRequired = slowdown;
-			T_Log.log("========== JVM USAGE =========="); //$NON-NLS-1$
-			T_Log.log("Heap used: " + used / (1024 * 1024) + " MB" //$NON-NLS-1$ //$NON-NLS-2$
-			);
-			T_Log.log("Heap committed: " + committed / (1024 * 1024) + " MB" //$NON-NLS-1$ //$NON-NLS-2$
-			);
-			T_Log.log("Heap max: " + max / (1024 * 1024) + " MB" //$NON-NLS-1$ //$NON-NLS-2$
-			);
-			T_Log.log("Heap usage: " //$NON-NLS-1$
+			printStatus(used, committed, max, heapUsage, current, previous);
+		}
+
+		/**
+		 * Returns a string representing the current heap memory and garbage colleaction
+		 * statistics.
+		 * 
+		 * @param used
+		 * @param committed
+		 * @param max
+		 * @param heapUsage
+		 * @param current
+		 * @param previous
+		 */
+		public static void printStatus(long used, long committed, long max, double heapUsage, WindowStats current, WindowStats previous) {
+			StringBuilder sb = new StringBuilder();
+			sb.append("========== JVM USAGE And Garbage Collection ==========\n"); //$NON-NLS-1$
+			sb.append("Heap Used: " + used / (1024 * 1024) + " MB\n"); //$NON-NLS-1$ //$NON-NLS-2$
+			sb.append("Heap Committed: " + committed / (1024 * 1024) + " MB\n"); //$NON-NLS-1$ //$NON-NLS-2$
+			sb.append("Heap Max: " + max / (1024 * 1024) + " MB\n"); //$NON-NLS-1$ //$NON-NLS-2$
+			sb.append("=================================\n"); //$NON-NLS-1$
+			sb.append("Heap Usage: " //$NON-NLS-1$
 					+ (heapUsage >= 0 ? String.format("%.2f%%", Double.valueOf(heapUsage * 100)) //$NON-NLS-1$
-							: "Unknown") //$NON-NLS-1$
+							: "Unknown") + "\n"); //$NON-NLS-1$ //$NON-NLS-2$
+			sb.append("GC Events (Last 3s): " + current.count + "\n" //$NON-NLS-1$ //$NON-NLS-2$
 			);
-			T_Log.log("GC events (last 3s): " + current.count //$NON-NLS-1$
+			sb.append("GC Total Time (Last 3s): " //$NON-NLS-1$
+					+ current.totalGcTimeMs + " MS\n" //$NON-NLS-1$
 			);
-			T_Log.log("GC total time (last 3s): " //$NON-NLS-1$
-					+ current.totalGcTimeMs + " ms" //$NON-NLS-1$
+			sb.append("GC Average Duration: " //$NON-NLS-1$
+					+ current.averageGcTimeMs() + " MS\n" //$NON-NLS-1$
 			);
-			T_Log.log("GC average duration: " //$NON-NLS-1$
-					+ current.averageGcTimeMs() + " ms" //$NON-NLS-1$
+			sb.append("Previous GC Time: " //$NON-NLS-1$
+					+ previous.totalGcTimeMs + " MS\n" //$NON-NLS-1$
 			);
-			T_Log.log("Previous GC time: " //$NON-NLS-1$
-					+ previous.totalGcTimeMs + " ms" //$NON-NLS-1$
+			sb.append("Slowdown Required: " + slowdownRequired + "\n" //$NON-NLS-1$ //$NON-NLS-2$
 			);
-			T_Log.log("Slowdown required: " + slowdownRequired //$NON-NLS-1$
-			);
-			T_Log.log("==============================="); //$NON-NLS-1$
+			sb.append("================================="); //$NON-NLS-1$
+			T_Log.log(sb.toString());
 		}
 
 		public static synchronized void shutdown() {
 			if (!STARTED.get()) {
 				return;
 			}
-			T_Log.log("Shutting down GC monitoring..."); //$NON-NLS-1$
+			T_Log.log("Shutting Down GC Monitoring..."); //$NON-NLS-1$
 			// 1. Stop accepting new scheduled executions
 			SCHEDULER.shutdownNow();
 			// 2. Unregister every GC notification listener
@@ -969,9 +1000,9 @@ public class HostMemoryManagemant {
 				try {
 					entry.getKey().removeNotificationListener(entry.getValue());
 				} catch (ListenerNotFoundException ignored) {
-					T_Log.log("Already removed GC listener: ", ignored, true); //$NON-NLS-1$
+					T_Log.log("Already Removed GC Listener: ", ignored, true); //$NON-NLS-1$
 				} catch (Exception e) {
-					T_Log.log("Failed to remove GC listener: ", e //$NON-NLS-1$
+					T_Log.log("Failed To Remove GC Listener: ", e //$NON-NLS-1$
 					);
 				}
 			}
@@ -980,7 +1011,7 @@ public class HostMemoryManagemant {
 			// 4. Wait for scheduler termination
 			try {
 				if (!SCHEDULER.awaitTermination(5, TimeUnit.SECONDS)) {
-					T_Log.log("GC scheduler did not terminate in time." //$NON-NLS-1$
+					T_Log.log("GC Scheduler Did Not Terminate In Time." //$NON-NLS-1$
 					);
 				}
 			} catch (InterruptedException _) {
@@ -996,7 +1027,7 @@ public class HostMemoryManagemant {
 				previousWindow = WindowStats.empty();
 			}
 			STARTED.set(false);
-			T_Log.log("GC monitoring completely stopped."); //$NON-NLS-1$
+			T_Log.log("GC Monitoring Completely Stopped."); //$NON-NLS-1$
 		}
 	}
 }
