@@ -891,6 +891,7 @@ public class HostMemoryManagemant {
 		}
 
 		private static void processGCEvent(Notification notification) {
+			T_Log.log("GC EVENT RECEIVED: " + notification.getType()); //$NON-NLS-1$
 			GarbageCollectionNotificationInfo info = GarbageCollectionNotificationInfo.from((javax.management.openmbean.CompositeData) notification.getUserData());
 			GcInfo gcInfo = info.getGcInfo();
 			synchronized (LOCK) {
