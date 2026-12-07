@@ -22,6 +22,7 @@ import javax.management.ListenerNotFoundException;
 import javax.management.Notification;
 import javax.management.NotificationEmitter;
 import javax.management.NotificationListener;
+import javax.management.openmbean.CompositeData;
 
 import com.sun.management.GarbageCollectionNotificationInfo;
 import com.sun.management.GarbageCollectorMXBean;
@@ -81,6 +82,8 @@ public class HostMemoryManagemant {
 	public static void setHostMemoryRefreshRateSec(long refreshRateSec) {
 		if (refreshRateSec > -1) {
 			refreshRate = refreshRateSec * 1000;// millis
+			GCMonitor.shutdown();
+			GCMonitor.start();
 		}
 		T_Log.log("Refresh Rate: " + refreshRate); //$NON-NLS-1$
 	}
@@ -787,13 +790,7 @@ public class HostMemoryManagemant {
 		private static final AtomicBoolean STARTED = new AtomicBoolean(
 				false);
 		private static final Object LOCK = new Object();
-		private static final ScheduledExecutorService SCHEDULER = Executors.newSingleThreadScheduledExecutor(r -> {
-			Thread t = new Thread(
-					r,
-					"GC-Statistics"); //$NON-NLS-1$
-			t.setDaemon(true);
-			return t;
-		});
+		private static ScheduledExecutorService SCHEDULER = null;
 		private static final Map<NotificationEmitter, NotificationListener> REGISTERED_LISTENERS = new ConcurrentHashMap<>();
 		// Current window counters
 		private static long currentCount;
@@ -853,6 +850,14 @@ public class HostMemoryManagemant {
 			if (!STARTED.compareAndSet(false, true)) {
 				return;
 			}
+			SCHEDULER = Executors.newSingleThreadScheduledExecutor(r -> {
+				final Thread t = new Thread(
+						r,
+						"GC-Statistics"); //$NON-NLS-1$
+				t.setDaemon(true);
+				t.setUncaughtExceptionHandler((_, e) -> T_Log.log("Uncaught GC Scheduler Exception", e)); //$NON-NLS-1$
+				return t;
+			});
 			int registered = 0;
 			for (GarbageCollectorMXBean gc : ManagementFactory.getPlatformMXBeans(GarbageCollectorMXBean.class)) {
 				if (!(gc instanceof NotificationEmitter)) {
@@ -892,7 +897,7 @@ public class HostMemoryManagemant {
 
 		private static void processGCEvent(Notification notification) {
 			T_Log.log("GC EVENT RECEIVED: " + notification.getType()); //$NON-NLS-1$
-			GarbageCollectionNotificationInfo info = GarbageCollectionNotificationInfo.from((javax.management.openmbean.CompositeData) notification.getUserData());
+			GarbageCollectionNotificationInfo info = GarbageCollectionNotificationInfo.from((CompositeData) notification.getUserData());
 			GcInfo gcInfo = info.getGcInfo();
 			synchronized (LOCK) {
 				currentCount++;
@@ -972,9 +977,9 @@ public class HostMemoryManagemant {
 			sb.append("Heap Usage: " //$NON-NLS-1$
 					+ (heapUsage >= 0 ? String.format("%.2f%%", Double.valueOf(heapUsage * 100)) //$NON-NLS-1$
 							: "Unknown") + "\n"); //$NON-NLS-1$ //$NON-NLS-2$
-			sb.append("GC Events (Last 3s): " + current.count + "\n" //$NON-NLS-1$ //$NON-NLS-2$
+			sb.append("GC Events (Last " + refreshRate + "MS): " + current.count + "\n" //$NON-NLS-1$ //$NON-NLS-2$ //$NON-NLS-3$
 			);
-			sb.append("GC Total Time (Last 3s): " //$NON-NLS-1$
+			sb.append("GC Total Time (Last " + refreshRate + "MS): " //$NON-NLS-1$ //$NON-NLS-2$
 					+ current.totalGcTimeMs + " MS\n" //$NON-NLS-1$
 			);
 			sb.append("GC Average Duration: " //$NON-NLS-1$
